@@ -198,7 +198,7 @@ class StreamManager:
     _DISPATCH_IDLE_SEC = 0.01
 
     # H1 tombstone TTL(초): 최근 삭제된 source_id 를 이 시간 동안 기억해 resurrect 를 막는다.
-    # delete_ipcam(commit+mediamtx round-trip)~WS start_capture 경합 창(~1 RTT)보다 넉넉히 크면 된다.
+    # delete_ipcam(commit)~WS start_capture 경합 창(~1 RTT)보다 넉넉히 크면 된다.
     # stream_key 는 재사용되지 않으므로 만료돼 잊혀도 안전(같은 sid 로 새 카메라가 생기지 않음).
     _TOMBSTONE_TTL = 30.0
 

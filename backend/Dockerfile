@@ -53,4 +53,9 @@ EXPOSE 8000
 
 # 기동 시 alembic upgrade head 로 스키마 적용 후 uvicorn (init_db create_all 아님).
 ENTRYPOINT ["/bin/sh", "/app/docker-entrypoint.sh"]
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# SSE 연결이 열려 있으면 uvicorn 이 종료에서 멈춘다 — 8초 뒤 남은 연결을 끊고 내려간다.
+# 그 뒤에 종료 처리(추론·추적기 정리 — main.py 의 stream_manager.shutdown)가 돈다.
+# Docker 강제 종료(10초)까지 남는 시간은 약 2초다 — 정리가 그보다 길면 강제 종료된다 (볼륨의 DB · 모델에는 영향 없음).
+# 추적기 프로세스(SAM3 · YOLO)까지 켠 채 재 보니 종료에 13.8초가 걸려(8초 대기 + 추적기 정상 종료 대기 5초 + 정리) Docker 기본 10초에는 137 로 끝났다.
+# 그래서 compose 의 backend 에 stop_grace_period 20초를 준다 (2026-12-04).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "8"]

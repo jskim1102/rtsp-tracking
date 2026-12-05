@@ -5,30 +5,25 @@
 logLevel: error
 logDestinations: [stdout]
 
+# Each account keeps only the permissions it uses, so a leaked password can do less.
+# The playback server is disabled (playback: no), so no account has the playback action.
 authInternalUsers:
-  # [0] Local runOnDemand ffmpeg publish/republish only.
+  # [0] Local runOnDemand ffmpeg publishes the transcoded stream. Nothing local reads it.
   - user: any
     pass:
     ips: ['127.0.0.1', '::1']
     permissions:
       - action: publish
-      - action: read
-      - action: playback
-  # [1] Backend control plane and stream management.
+  # [1] Backend control plane: path add/patch/delete and status through the API only.
   - user: backend
     pass: changeme          # MTX_AUTHINTERNALUSERS_1_PASS
     permissions:
       - action: api
-      - action: publish
-      - action: read
-      - action: playback
-  # [2] Browser viewer, restricted to this module's path prefix.
+  # [2] Browser viewer (WebRTC) and RTSP re-streaming, restricted to this module's path prefix.
   - user: viewer_rtsp_tracking
     pass: changeme          # MTX_AUTHINTERNALUSERS_2_PASS
     permissions:
       - action: read
-        path: ~^rtsp_tracking__
-      - action: playback
         path: ~^rtsp_tracking__
 
 api: yes
@@ -56,5 +51,14 @@ pprof: no
 pathDefaults:
   runOnDemandCloseAfter: 10s
   runOnDemandStartTimeout: 10s
+  # Status hooks notify the backend, which pushes changes to browsers over SSE.
+  # The backend also re-checks /v3/paths/list every 5 seconds, so a missed hook is corrected there.
+  # Commands run without a shell, so the unquoted & stays part of the URL.
+  # -T 3 keeps wget processes from piling up when the backend does not answer.
+  # backend:8000 resolves only inside compose; with dev.sh the hooks fail and the 5-second check takes over.
+  runOnReady: wget -q -T 3 -O /dev/null --post-data= http://backend:8000/internal/mediamtx/hook?event=ready&path=$MTX_PATH&reader=$MTX_READER_ID
+  runOnNotReady: wget -q -T 3 -O /dev/null --post-data= http://backend:8000/internal/mediamtx/hook?event=notready&path=$MTX_PATH&reader=$MTX_READER_ID
+  runOnRead: wget -q -T 3 -O /dev/null --post-data= http://backend:8000/internal/mediamtx/hook?event=read&path=$MTX_PATH&reader=$MTX_READER_ID
+  runOnUnread: wget -q -T 3 -O /dev/null --post-data= http://backend:8000/internal/mediamtx/hook?event=unread&path=$MTX_PATH&reader=$MTX_READER_ID
 
 paths: {}

@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from "react";
-import { apiBase } from "../hooks/useApi";
 
 export interface TrackerInfo {
   name: string;
@@ -40,7 +39,7 @@ export default function TrackerSwitchBar({
 
     let cancelled = false;
     setLoading(true);
-    fetch(`${apiBase()}/api/tracker`)
+    fetch(`/api/tracker`)
       .then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return (await response.json()) as TrackerInfo;
@@ -81,7 +80,7 @@ export default function TrackerSwitchBar({
       if (switchTracker) {
         next = await switchTracker(name);
       } else {
-        const response = await fetch(`${apiBase()}/api/tracker`, {
+        const response = await fetch(`/api/tracker`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name }),

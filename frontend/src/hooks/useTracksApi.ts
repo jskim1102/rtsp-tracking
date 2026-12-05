@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiBase } from "./useApi";
 import type { TrackLifecycleEvent } from "./useTracksWs";
 import {
   nextTrackPollDelay,
@@ -41,7 +40,7 @@ export function useTracksApi(options: UseTracksApiOptions = {}) {
     const poll = async () => {
       const eventVersion = eventVersionRef.current;
       try {
-        const response = await fetch(`${apiBase()}/api/tracks`);
+        const response = await fetch(`/api/tracks`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const snapshot = (await response.json()) as TracksSnapshot;
         if (!cancelled && eventVersion === eventVersionRef.current) {
@@ -71,7 +70,7 @@ export function useTracksApi(options: UseTracksApiOptions = {}) {
 
   const reset = useCallback(async () => {
     if (!mockMode) {
-      const response = await fetch(`${apiBase()}/api/tracks/reset`, {
+      const response = await fetch(`/api/tracks/reset`, {
         method: "POST",
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);

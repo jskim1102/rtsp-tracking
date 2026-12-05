@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { apiBase } from "../hooks/useApi";
 import {
   useTracksApi,
   type TrackerResetNotice,
@@ -37,7 +36,7 @@ function formatTime(epochSeconds: number): string {
 
 function thumbnailSrc(url: string): string {
   if (/^(?:https?:|data:|blob:)/.test(url)) return url;
-  return `${apiBase()}${url.startsWith("/") ? url : `/${url}`}`;
+  return url.startsWith("/") ? url : `/${url}`; // 같은 출처 상대 경로 — 프록시가 /api 를 backend 로 넘긴다
 }
 
 export default function TrackGalleryPanel({
@@ -159,6 +158,7 @@ export default function TrackGalleryPanel({
               <div className="track-tile-thumb">
                 <img
                   src={thumbnailSrc(item.thumb_url)}
+                  loading="lazy" // 화면 밖 썸네일은 부르지 않는다 — 항목이 수백 개여도 nginx 요청 제한(/api/ 순간 250)에 걸리지 않게
                   alt={`track #${item.track_id} 첫 등장 crop`}
                 />
               </div>

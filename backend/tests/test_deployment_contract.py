@@ -46,13 +46,15 @@ def test_compose_supports_backend_image_and_waits_for_healthy_services():
     frontend = _service_block(compose, "frontend")
 
     assert "context: ./backend" in backend
-    assert "image: ghcr.io/jskim1102/rtsp-tracking-backend:latest" in backend
+    # 2026-11-24 ghcr 폐지 — 미리 만든 이미지를 받지 않고 이 PC 에서 빌드한다.
+    assert "ghcr.io" not in backend
     assert "pull_policy: build" not in backend
     assert "pull_policy: build" in frontend
     assert "healthcheck:" in backend
     assert "http://127.0.0.1:8000/api/health" in backend
     assert "healthcheck:" in frontend
-    assert "http://127.0.0.1/" in frontend
+    # frontend 는 HTTPS 프록시다 — 자체 서명 인증서일 수 있어 healthcheck 는 curl -k 로 본다.
+    assert "https://127.0.0.1/" in frontend
     assert re.search(
         r"(?m)^    depends_on:\n      backend:\n        condition: service_healthy$",
         frontend,

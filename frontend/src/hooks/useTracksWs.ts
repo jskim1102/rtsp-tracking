@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { apiBase } from "./useApi";
+import { sameOriginWsUrl } from "../utils/sameOriginWs";
 import type { Track } from "../components/TrackingOverlay";
 
 const RECONNECT_DELAY = 2000;
@@ -62,7 +62,8 @@ export function useTracksWs(
       arrivalsRef.current = arrivals;
       setTrackFps(arrivals.length / (TRACK_FPS_WINDOW_MS / 1000));
     }, 1000);
-    const wsUrl = `${apiBase().replace(/^http/, "ws")}/api/ipcams/${streamKey}/ws`;
+    // 같은 출처의 프록시로 붙는다 — 스킴은 화면 주소를 따른다(https → wss, http → ws).
+    const wsUrl = sameOriginWsUrl(`/api/ipcams/${streamKey}/ws`);
 
     const connect = () => {
       if (unmounted) return;
