@@ -33,10 +33,14 @@ class TrackConfirmer:
         self._announced: set[int] = set()
         self._last_seen_frame: dict[int, int] = {}
 
+    def register(self, frame_index: int, track_id: int) -> None:
+        """Start the TTL for a prompt that may never produce a visible mask."""
+        self._last_seen_frame[track_id] = frame_index
+
     def observe(self, frame_index: int, raw: list[RawTrack]) -> list[Track]:
         current_ids = {item.track_id for item in raw}
         for track_id in current_ids:
-            self._last_seen_frame[track_id] = frame_index
+            self.register(frame_index, track_id)
 
         expired_ids = {
             track_id

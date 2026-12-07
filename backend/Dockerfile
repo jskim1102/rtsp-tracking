@@ -42,6 +42,7 @@ RUN mkdir -p /app/models
 
 # 애플리케이션 소스 + 마이그레이션 (alembic 이 스키마 정본 — RULES §9)
 COPY app ./app
+COPY third_party ./third_party
 COPY alembic ./alembic
 COPY alembic.ini ./
 COPY --chmod=0755 docker-entrypoint.sh /app/docker-entrypoint.sh

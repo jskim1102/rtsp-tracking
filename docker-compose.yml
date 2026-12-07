@@ -49,6 +49,9 @@ services:
       TRACKER_CONCEPT_PROMPT: ${TRACKER_CONCEPT_PROMPT:-person}
       TRACK_CONFIRM_FRAMES: ${TRACK_CONFIRM_FRAMES:-3}
       TRACKER_CHECKPOINT: ${TRACKER_CHECKPOINT:-facebook/sam3}
+      MOTIP_CHECKPOINT: ${MOTIP_CHECKPOINT:-}
+      SAMURAI_CHECKPOINT: ${SAMURAI_CHECKPOINT:-facebook/sam2.1-hiera-base-plus}
+      SAMURAI_MOTION: ${SAMURAI_MOTION:-1}
       HF_TOKEN: ${HF_TOKEN:-}
       TRACKER_INPUT_SIZE: ${TRACKER_INPUT_SIZE:-560}
       TRACKER_FP16: ${TRACKER_FP16:-true}
@@ -69,6 +72,7 @@ services:
       # SQLite DB 영속화 — named volume (원본 bind-mount `touch deepeye.db` 트랩 회피).
       - ipcam_db:/app/data
       - yolo_weights:/app/models
+      - ./backend/weights/motip:/app/weights/motip:ro
       # gated SAM3 checkpoint cache — token은 env, weights는 image에 미동봉.
       - hf_weights:/root/.cache/huggingface
     networks:

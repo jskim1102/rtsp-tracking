@@ -27,7 +27,9 @@ def test_registry_exposes_all_implemented_trackers_and_capabilities():
     tracker = create_tracker("sam3", backend=object())
 
     assert tracker.capabilities == {"concept_prompt": True}
-    assert available_trackers() == ["sam3", "yolo-botsort", "yolo-bytetrack"]
+    assert available_trackers() == ["sam3", "yolo-botsort", "yolo-bytetrack", "motip", "samurai"]
+    assert tracker_capabilities("samurai") == {"concept_prompt": False}
+    assert tracker_capabilities("motip") == {"concept_prompt": False}
     assert tracker_capabilities("yolo-botsort") == {"concept_prompt": False}
     assert tracker_capabilities("yolo-bytetrack") == {"concept_prompt": False}
 
@@ -46,9 +48,6 @@ def test_phase6_tracker_names_are_reserved_and_storm_is_removed():
         "motip",
         "samurai",
     ]
-    for name in ("motip", "samurai"):
-        with pytest.raises(NotImplementedError, match=name):
-            create_tracker(name)
     with pytest.raises(ValueError, match="unregistered tracker"):
         create_tracker("storm")
 

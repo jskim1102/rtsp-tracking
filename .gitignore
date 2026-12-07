@@ -45,3 +45,6 @@ certs/*
 # YOLO 가중치 캐시
 *.pt
 backend/models/
+
+# MOTIP release checkpoints
+/backend/weights/

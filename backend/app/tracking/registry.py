@@ -12,7 +12,9 @@ from functools import partial
 from typing import Any
 
 from app.tracking.base import TrackerAdapter
+from app.tracking.motip_adapter import MotipAdapter
 from app.tracking.sam3_adapter import Sam3Adapter
+from app.tracking.samurai_adapter import SamuraiAdapter
 from app.tracking.ultralytics_adapter import UltralyticsTrackerAdapter
 
 _RESERVED = ("sam3", "yolo-botsort", "yolo-bytetrack", "motip", "samurai")
@@ -20,11 +22,15 @@ _FACTORIES: dict[str, Callable[..., TrackerAdapter]] = {
     "sam3": Sam3Adapter,
     "yolo-botsort": partial(UltralyticsTrackerAdapter, "yolo-botsort"),
     "yolo-bytetrack": partial(UltralyticsTrackerAdapter, "yolo-bytetrack"),
+    "motip": MotipAdapter,
+    "samurai": SamuraiAdapter,
 }
 _CAPABILITIES = {
     "sam3": Sam3Adapter.capabilities,
     "yolo-botsort": UltralyticsTrackerAdapter.capabilities,
     "yolo-bytetrack": UltralyticsTrackerAdapter.capabilities,
+    "motip": MotipAdapter.capabilities,
+    "samurai": SamuraiAdapter.capabilities,
 }
 
 
