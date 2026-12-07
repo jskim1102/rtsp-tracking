@@ -1,6 +1,7 @@
 import os
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -36,7 +37,41 @@ class FakeModel(torch.nn.Module):
         return torch.tensor([[[[[9., 0., 0.]]]]]), None, None
 
 
-def test_step_confirmation_isolation_reset_and_close(monkeypatch):
+class FakeDetector:
+    boxes = [(20, 10, 60, 30)]
+    calls = 0
+
+    def __init__(self, **_kwargs):
+        pass
+
+    def detect(self, frame):
+        type(self).calls += 1
+        return [SimpleNamespace(bbox=box) for box in self.boxes]
+
+
+@pytest.fixture
+def fake_detector(monkeypatch):
+    monkeypatch.setattr(motip_adapter, "YoloSegDetector", FakeDetector)
+    monkeypatch.setattr(FakeDetector, "boxes", [(20, 10, 60, 30)])
+    monkeypatch.setattr(FakeDetector, "calls", 0)
+
+
+def test_only_tracks_yolo_saw_a_person_on_are_shown(monkeypatch, fake_detector):
+    monkeypatch.setattr(motip_adapter, "_load_model", lambda device, dtype: FakeModel())
+    adapter = create_tracker("motip", config={"device": "cpu", "input_size": 32, "confirm_frames": 1})
+    session = adapter.create_session("a", {})
+    frame = np.full((40, 80, 3), [0, 0, 255], np.uint8)
+    monkeypatch.setattr(FakeDetector, "boxes", [(0, 0, 10, 10)])  # no person on the MOTIP box
+    assert session.update(frame, 0) == [] and session.update(frame, 1) == []
+    monkeypatch.setattr(FakeDetector, "boxes", [(20, 10, 60, 30)])
+    assert [t.track_id for t in session.update(frame, 2)] == [0]
+    calls = FakeDetector.calls
+    monkeypatch.setattr(FakeDetector, "boxes", [])  # once verified the track stays, and YOLO rests
+    assert [t.track_id for t in session.update(frame, 3)] == [0]
+    assert FakeDetector.calls == calls
+
+
+def test_step_confirmation_isolation_reset_and_close(monkeypatch, fake_detector):
     model = FakeModel()
     loads = []
 

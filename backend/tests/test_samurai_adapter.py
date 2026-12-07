@@ -43,6 +43,29 @@ class Detector:
         return self.detections
 
 
+def test_track_without_a_person_is_dropped_after_the_miss_budget():
+    backend, detector = Backend(), Detector()
+    session = create_tracker("samurai", backend=backend, detector=detector).create_session(
+        "camera", {"confirm_frames": 1, "person_miss_frames": 2}
+    )
+    bbox, polygon = (0, 0, 10, 10), [(0, 0), (9, 0), (9, 9), (0, 9)]
+    backend.tracks = [RawTrack(0, bbox, polygon, 0.9)]
+    detector.detections = [Detection(bbox, 0.9, polygon)]
+    assert [t.track_id for t in session.update(None, 0)] == [0]
+    detector.detections = []  # the person left; SAM2 still reports a mask
+    assert [t.track_id for t in session.update(None, 1)] == [0]
+    assert session.update(None, 2) == [] and backend.removed == [0]
+    detector.detections = [Detection(bbox, 0.9, polygon)]  # one sighting resets the count
+    backend.tracks, backend.removed = [RawTrack(1, bbox, polygon, 0.9)], []
+    session.update(None, 3)
+    detector.detections = []
+    session.update(None, 4)
+    detector.detections = [Detection(bbox, 0.9, polygon)]
+    session.update(None, 5)
+    detector.detections = []
+    assert [t.track_id for t in session.update(None, 6)] == [1] and backend.removed == []
+
+
 def test_mask_association_newborn_and_ttl():
     backend, detector = Backend(), Detector()
     session = create_tracker("samurai", backend=backend, detector=detector).create_session(

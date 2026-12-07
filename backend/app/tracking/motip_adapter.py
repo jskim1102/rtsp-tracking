@@ -10,10 +10,20 @@ import numpy as np
 from app import config as app_config
 from app.tracking.base import Track
 from app.tracking.confirm import RawTrack, TrackConfirmer
-from app.tracking.detector import _auto_device
+from app.inference.models_dir import PRESET_MODELS
+from app.tracking.detector import YoloSegDetector, _auto_device
 
 _BACKEND = Path(__file__).resolve().parents[2]
 _MODEL = "r50_deformable_detr_motip_dancetrack"
+
+
+def _iou(a, b) -> float:
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+    return w * h / (area(a) + area(b) - w * h)
 
 
 def _load_model(device, dtype):
@@ -45,6 +55,13 @@ class MotipAdapter:
         fp16 = self._config.get("fp16", app_config.TRACKER_FP16)
         self.dtype = torch.float16 if fp16 and self.device.startswith("cuda") else torch.float32
         self.model = _load_model(self.device, self.dtype)
+        # MOTIP's one class is "dancer": on CCTV it also boxes things that are not people.
+        self.detector = YoloSegDetector(
+            model_name=self._config.get("model") or PRESET_MODELS[0],
+            device=self.device,
+            conf=0.25,  # a second opinion on MOTIP's own box, so weaker evidence is enough
+            imgsz=self._config.get("input_size", app_config.TRACKER_INPUT_SIZE),
+        )
 
     def create_session(self, camera_id: str, config: dict) -> _MotipSession:
         return _MotipSession(self, self._config | config)
@@ -55,6 +72,7 @@ class _MotipSession:
         self._adapter = adapter
         self._runtime = None
         self._frame_index = 0
+        self._people: set[int] = set()
         self._input_size = int(config.get("input_size", app_config.TRACKER_INPUT_SIZE))
         self._confirmer = TrackConfirmer(
             confirm_frames=int(config.get("confirm_frames", app_config.TRACK_CONFIRM_FRAMES)),
@@ -89,6 +107,16 @@ class _MotipSession:
                     result["id"].tolist(), result["bbox"].tolist(), result["score"].tolist(), strict=True
                 )
             ]
+        # A track is shown only after YOLO has seen a person on it once. YOLO runs only while
+        # some track is still unverified, so a settled scene costs nothing extra.
+        self._people &= {track.track_id for track in raw}
+        if any(track.track_id not in self._people for track in raw):
+            people = [detection.bbox for detection in self._adapter.detector.detect(frame)]
+            self._people |= {
+                track.track_id for track in raw
+                if any(_iou(track.bbox, box) >= 0.5 for box in people)
+            }
+        raw = [track for track in raw if track.track_id in self._people]
         self._frame_index += 1
         return self._confirmer.observe(self._frame_index, raw)
 
@@ -100,6 +128,7 @@ class _MotipSession:
             raise RuntimeError("tracker session is closed")
         self._runtime = None
         self._frame_index = 0
+        self._people.clear()
         self._confirmer.reset()
 
     def close(self) -> None:

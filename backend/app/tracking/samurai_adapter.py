@@ -63,6 +63,10 @@ class _SamuraiSession:
         self.handle = adapter.backend.create_session(camera_id)
         self.frame_index = 0
         self.unmatched_tracks = set()
+        # SAM2 keeps a mask alive after the person has left (it slides onto the background).
+        # A track YOLO has not seen a person on for this many frames in a row is dropped.
+        self.person_miss_frames = int(config.get("person_miss_frames", 30))
+        self.misses: dict[int, int] = {}
         self.confirmer = TrackConfirmer(
             int(config.get("confirm_frames", settings.TRACK_CONFIRM_FRAMES)),
             int(config.get("track_state_ttl_frames", 300)),
@@ -85,7 +89,11 @@ class _SamuraiSession:
             if detection.score >= 0.7 and max(overlaps.values(), default=0.0) < 0.1:
                 track_id = self.adapter.backend.add_object(self.handle, detection.bbox)
                 self.confirmer.register(self.frame_index, track_id)
-        return self.confirmer.observe(self.frame_index, tracks)
+        self.misses = {i: self.misses.get(i, 0) + 1 if i in self.unmatched_tracks else 0 for i in masks}
+        gone = {i for i, count in self.misses.items() if count >= self.person_miss_frames}
+        for track_id in gone:
+            self.adapter.backend.remove_object(self.handle, track_id)
+        return self.confirmer.observe(self.frame_index, [t for t in tracks if t.track_id not in gone])
 
     def acknowledge_new_tracks(self, track_ids):
         self.confirmer.acknowledge_new_tracks(track_ids)
@@ -103,3 +111,4 @@ class _SamuraiSession:
             self.handle = None
         self.confirmer.reset()
         self.unmatched_tracks.clear()
+        self.misses.clear()
