@@ -163,6 +163,7 @@ def test_tracker_get_and_put_expose_registry_and_reset_on_actual_change(
         "name": "sam3",
         "available": ["sam3", "motip"],
         "capabilities": {"concept_prompt": True},
+        "ready": True,
     }
     assert changed.status_code == 200
     assert changed.json()["name"] == "motip"

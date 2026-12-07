@@ -14,6 +14,7 @@ from app.tracking.runner import (
     TrackerRunner,
     _SessionRouter,
     _WorkerFailure,
+    _WorkerReady,
     _WorkerResult,
     _tracker_worker_main,
 )
@@ -190,6 +191,30 @@ def test_worker_reports_adapter_startup_failure_and_returns(caplog):
     message = "tracker startup failed (sam3): CUDA out of memory"
     assert results.get_nowait() == _WorkerFailure(message)
     assert message in caplog.text
+
+
+def test_worker_announces_ready_once_the_adapter_is_built():
+    results = queue.Queue()
+    stop = threading.Event()
+    stop.set()
+    _tracker_worker_main(
+        "sam3", {}, queue.Queue(), results, queue.Queue(), stop, make_fake_adapter
+    )
+
+    assert results.get_nowait() == _WorkerReady()
+
+
+def test_runner_is_not_ready_until_the_worker_announces_it():
+    runner = TrackerRunner(adapter_factory=make_fake_adapter)
+    assert runner.get_status()["ready"] is True  # stopped: nothing is loading
+
+    runner._running = True
+    runner._out_q = queue.Queue()
+    assert runner.get_status()["ready"] is False
+
+    runner._out_q.put(_WorkerReady())
+    runner.drain_results()
+    assert runner.get_status()["ready"] is True
 
 
 def test_worker_recovers_from_a_corrupted_input_queue_payload():

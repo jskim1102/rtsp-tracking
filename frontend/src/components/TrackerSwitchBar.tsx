@@ -3,6 +3,8 @@ import { useEffect, useMemo, useState } from "react";
 export interface TrackerInfo {
   name: string;
   available: string[];
+  // false = 켜진 추적기가 아직 모델을 내려받거나 올리는 중
+  ready?: boolean;
 }
 
 interface TrackerSlot {
@@ -63,6 +65,21 @@ export default function TrackerSwitchBar({
     };
   }, [initialInfo]);
 
+  // 모델 준비가 끝날 때까지 2초마다 다시 묻는다 (처음 켜면 모델을 내려받느라 몇 분 걸린다).
+  const preparing = info?.ready === false;
+  useEffect(() => {
+    if (!preparing) return;
+    const timer = window.setInterval(() => {
+      fetch(`/api/tracker`)
+        .then((response) => (response.ok ? response.json() : null))
+        .then((next: TrackerInfo | null) => {
+          if (next) setInfo(next);
+        })
+        .catch(() => undefined);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [preparing]);
+
   const available = useMemo(() => new Set(info?.available ?? []), [info]);
 
   const selectTracker = async (name: string, label: string) => {
@@ -117,6 +134,11 @@ export default function TrackerSwitchBar({
           );
         })}
       </div>
+      {preparing && (
+        <p className="tracker-switch-preparing" role="status">
+          모델을 준비하는 중입니다. 처음 켤 때는 모델을 내려받느라 몇 분 걸립니다. 다른 추적기로 바꾸면 처음부터 다시 받습니다.
+        </p>
+      )}
       {error && <p className="form-error tracker-switch-error">{error}</p>}
     </>
   );

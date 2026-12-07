@@ -46,6 +46,11 @@ class _WorkerFailure:
 
 
 @dataclass(frozen=True, slots=True)
+class _WorkerReady:
+    """The child built its adapter (model downloaded and loaded)."""
+
+
+@dataclass(frozen=True, slots=True)
 class _SourceGeneration:
     source_id: str
     generation: int
@@ -241,6 +246,7 @@ def _tracker_worker_main(
         _put_latest(out_q, _WorkerFailure(message))
         return
 
+    _put_latest(out_q, _WorkerReady())
     router = _SessionRouter(adapter, adapter_config)
     measured = False
     idle_started = time.perf_counter()
@@ -373,6 +379,7 @@ class TrackerRunner:
         self._drop_count = 0
         self._duty_ewma = 0.0
         self._last_error = ""
+        self._ready = False
 
     def _discard_previous_output_locked(self, out_q: Any) -> None:
         if out_q is None:
@@ -431,6 +438,7 @@ class TrackerRunner:
                     daemon=True,
                     name=f"tracker-{self.model_name}",
                 )
+                self._ready = False
                 self._proc.start()
                 self._running = True
                 logger.info(
@@ -666,6 +674,10 @@ class TrackerRunner:
                         self._last_error = item.message
                     logger.error("%s", item.message)
                     continue
+                if isinstance(item, _WorkerReady):
+                    with self._lock:
+                        self._ready = True
+                    continue
                 if isinstance(item, _WorkerResult):
                     result = item.result
                     with self._lock:
@@ -678,6 +690,9 @@ class TrackerRunner:
                     # Compatibility for injected tests/legacy queue contents. New
                     # worker processes always emit _WorkerResult.
                     result = item
+                with self._lock:
+                    # _put_latest may have displaced the ready marker under load.
+                    self._ready = True
                 self._observe_duty(result)
                 collected.append(result)
             collected.sort(key=lambda result: result.request_id)
@@ -750,4 +765,6 @@ class TrackerRunner:
                 "model": self.model_name,
                 "device": self.device or "auto",
                 "last_error": self._last_error,
+                # False only while a started worker is still downloading/loading its model.
+                "ready": self._ready or not self._running,
             }

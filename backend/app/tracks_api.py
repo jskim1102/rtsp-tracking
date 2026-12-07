@@ -42,7 +42,8 @@ def reset_tracks() -> dict[str, bool]:
 
 
 def _tracker_info() -> dict[str, object]:
-    name = str(stream_manager.get_inference_config()["model"])
+    config = stream_manager.get_inference_config()
+    name = str(config["model"])
     try:
         capabilities = tracker_capabilities(name)
     except ValueError:
@@ -51,6 +52,7 @@ def _tracker_info() -> dict[str, object]:
         "name": name,
         "available": available_trackers(),
         "capabilities": capabilities,
+        "ready": bool(config.get("ready", True)),
     }
 
 
