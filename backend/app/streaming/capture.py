@@ -91,6 +91,12 @@ class VideoCaptureThread:
         # force_stop 되면 True (영구). _ensure_running 이 죽은 캡처를 다시 켜지 못하게 한다 —
         # delete↔reuse 경합에서 삭제된 카메라 RTSP 재디코드(resurrection)를 막는다.
         self._dead = False
+        # 재연결은 프레임 공백이라 manager 가 이 hook 으로 tracker session 을 새로 시작한다.
+        self.on_reconnect: Optional[Callable[[str], None]] = None
+        # The loop ended on its own (decoder closed) while viewers stayed — the next start is a restart.
+        self._ended_by_itself = False
+        # Generation that release_viewer/force_stop told to stop: a read still in flight is dropped.
+        self._stopped_gen = -1
 
     # ── lifecycle ────────────────────────────────────────────────
 
@@ -164,10 +170,20 @@ class VideoCaptureThread:
         안에서 확정하므로 _ensure_running 의 기동과도 일관된다."""
         with self._lock:
             self._ref_count = max(0, self._ref_count - 1)
+            if self._ref_count == 0:
+                self._ended_by_itself = False  # the idle stop already resets the session
             if self._ref_count > 0 or not self._running:
                 return None
             self._running = False
+            self._stopped_gen = self._generation
             return self._thread
+
+    def take_ended_by_itself(self) -> bool:
+        """True once if the last loop ended on its own while viewers stayed (manager resets on restart)."""
+        with self._lock:
+            ended = self._ended_by_itself
+            self._ended_by_itself = False
+            return ended
 
     def stop(self) -> None:
         """ref_count 감소, 0 이면 종료+join (release_viewer + join 편의 래퍼)."""
@@ -182,6 +198,7 @@ class VideoCaptureThread:
         with self._lock:
             self._dead = True
             self._running = False
+            self._stopped_gen = self._generation
             thread = self._thread
         if thread:
             thread.join(timeout=3)
@@ -267,16 +284,21 @@ class VideoCaptureThread:
         except Exception:
             logger.debug("Capture %s — CAP_PROP_BUFFERSIZE 설정 실패", self.source_id, exc_info=True)
 
-    def _frame_timestamp(self, cap: cv2.VideoCapture, read_ts: float) -> float:
-        """가능하면 OpenCV PTS 를 wall-clock 에 매핑해 실제 프레임 간격을 보존한다."""
+    @staticmethod
+    def _read_pts_msec(cap: cv2.VideoCapture) -> Optional[float]:
+        """방금 읽은 프레임의 PTS. decoder 를 부르므로 막힐 수 있다 — 공유 상태는 건드리지 않는다."""
         get = getattr(cap, "get", None)
         if get is None:
-            return read_ts
+            return None
         try:
             pts_msec = float(get(cv2.CAP_PROP_POS_MSEC))
         except Exception:
-            return read_ts
-        if not math.isfinite(pts_msec) or pts_msec <= 0:
+            return None
+        return pts_msec if math.isfinite(pts_msec) and pts_msec > 0 else None
+
+    def _frame_timestamp(self, pts_msec: Optional[float], read_ts: float) -> float:
+        """가능하면 OpenCV PTS 를 wall-clock 에 매핑해 실제 프레임 간격을 보존한다."""
+        if pts_msec is None:
             return read_ts
 
         if (
@@ -338,6 +360,13 @@ class VideoCaptureThread:
             if not accepted:
                 new_cap.release()
                 return None
+
+            # 새 decoder 의 첫 프레임 제출 전에 옛 tracker session 을 끊는다.
+            if self.on_reconnect is not None:
+                try:
+                    self.on_reconnect(self.source_id)
+                except Exception:
+                    logger.exception("Capture %s — on_reconnect 예외", self.source_id)
 
             # source 고유 위상은 유지하고 deadline만 현재 주기에서 다시 계산한다.
             self._next_submit_ts = self._phase_deadline(
@@ -427,14 +456,19 @@ class VideoCaptureThread:
                     time.sleep(0.01)
                     continue
 
+                # The decoder call sits before the check: nothing that can block may come between the check and frame_cb.
+                pts_msec = self._read_pts_msec(cap)
+
                 # fix20: 디코드 직후 세대 재확인 — superseded면 shared metrics/제출 모두 차단.
-                if gen != self._generation:
+                # A read that outlived stop/force_stop must not reach the already reset tracker session.
+                if gen != self._generation or gen == self._stopped_gen:
                     break
                 last_ok = read_ts
                 frame_monotonic = time.monotonic()
                 self._record_frame_advance(frame_monotonic)
 
-                captured_at = self._frame_timestamp(cap, read_ts)
+                # After the check: a discarded read must not move the PTS clock the next start uses.
+                captured_at = self._frame_timestamp(pts_msec, read_ts)
 
                 # 추론 워커에 raw 프레임 제출 (drift-free 쓰로틀링) — 좌표 전용.
                 # 이상적 다음 시각으로 진행 — 늦어졌으면 now 로 점프하여 누적 drift 없음.
@@ -453,6 +487,8 @@ class VideoCaptureThread:
             cap.release()
             with self._lock:
                 if gen == self._generation:
+                    # Still marked running = nobody stopped it: the loop ended on its own.
+                    self._ended_by_itself = self._running
                     self._cap = None
                     self._running = False
             logger.info("Capture %s 종료 (gen=%d)", self.source_id, gen)

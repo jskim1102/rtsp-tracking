@@ -483,6 +483,10 @@ async def ipcam_ws(websocket: WebSocket, stream_key: str) -> None:
     # rtsp_url 은 비번 포함 → 로그엔 마스킹값만 (평문 자격증명 누수 차단, P1).
     logger.info("detection WS 연결: %s (rtsp=%s)", sid, mask_rtsp_credentials(cam.rtsp_url))
 
+    # Own cursor per connection: every viewer of the camera gets every tracker event (no first-reader pop).
+    open_cursor = getattr(stream_manager, "open_tracker_event_cursor", None)
+    event_cursor = open_cursor(sid) if callable(open_cursor) else None
+
     # backend 가 RTSP 를 직접 저 fps 디코드해 추론 워커에 제출 (영상 WHEP 와 별개 경로).
     if not stream_manager.start_capture(sid, cam.rtsp_url):
         logger.warning("Capture %s 시작 실패 — RTSP 연결 안 됨", sid)
@@ -492,7 +496,12 @@ async def ipcam_ws(websocket: WebSocket, stream_key: str) -> None:
     try:
         prev_track_ts: float = 0.0
         while True:
-            for event in stream_manager.drain_tracker_events(sid):
+            events = (
+                stream_manager.drain_tracker_events(sid)
+                if event_cursor is None
+                else stream_manager.drain_tracker_events(sid, event_cursor)
+            )
+            for event in events:
                 await websocket.send_json(event)
             # tracker 결과 갱신 시에만 tracks JSON 송출 — binary 없음(영상=WHEP).
             result = stream_manager.get_source_latest_tracks(sid)

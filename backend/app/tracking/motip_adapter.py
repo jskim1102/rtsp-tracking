@@ -15,6 +15,9 @@ from app.tracking.detector import YoloSegDetector, _auto_device
 
 _BACKEND = Path(__file__).resolve().parents[2]
 _MODEL = "r50_deformable_detr_motip_dancetrack"
+_PERSON_IOU = 0.5
+_PERSON_MISS_LIMIT = 30  # updates without a YOLO person before a track is hidden again
+_PERSON_RECHECK = _PERSON_MISS_LIMIT // 2  # recheck early so one YOLO miss does not hide a person
 
 
 def _iou(a, b) -> float:
@@ -24,6 +27,72 @@ def _iou(a, b) -> float:
         return 0.0
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     return w * h / (area(a) + area(b) - w * h)
+
+
+def _max_assignment(gain) -> list[tuple[int, int]]:
+    """Return the (row, col) pairs of the one-to-one assignment with the largest total gain (Hungarian)."""
+    if len(gain) > len(gain[0]):
+        return [(row, col) for col, row in _max_assignment([list(column) for column in zip(*gain)])]
+    rows, cols = len(gain), len(gain[0])
+    u, v, owner, way = [0.0] * (rows + 1), [0.0] * (cols + 1), [0] * (cols + 1), [0] * (cols + 1)
+    for row in range(1, rows + 1):
+        owner[0], col0 = row, 0
+        best, used = [float("inf")] * (cols + 1), [False] * (cols + 1)
+        while owner[col0]:
+            used[col0], row0, delta, col1 = True, owner[col0], float("inf"), 0
+            for col in range(1, cols + 1):
+                if not used[col]:
+                    cost = -gain[row0 - 1][col - 1] - u[row0] - v[col]
+                    if cost < best[col]:
+                        best[col], way[col] = cost, col0
+                    if best[col] < delta:
+                        delta, col1 = best[col], col
+            for col in range(cols + 1):
+                if used[col]:
+                    u[owner[col]] += delta
+                    v[col] -= delta
+                else:
+                    best[col] -= delta
+            col0 = col1
+        while col0:
+            col1 = way[col0]
+            owner[col0], col0 = owner[col1], col1
+    return [(owner[col] - 1, col - 1) for col in range(1, cols + 1) if owner[col]]
+
+
+def _match_people(tracks, people, confirmed) -> tuple[set[int], set[int]]:
+    """Pair YOLO persons with tracks one-to-one, then find duplicate tracks.
+
+    The pairing has the most pairs, then the largest IoU sum; a confirmed track wins only a tie.
+    Returns (matched, duplicates). A track left without a person while overlapping a person another
+    track took is a second box on that person; of the two, a confirmed track outranks a new one.
+    """
+    owner: dict[int, int] = {}  # person index -> track id
+    if tracks and people:
+        base = len(people) + 1  # one more pair always outweighs any IoU sum
+        gain = [
+            [
+                base + iou + (1e-3 if track.track_id in confirmed else 0.0) if iou >= _PERSON_IOU else 0.0
+                for iou in (_iou(track.bbox, box) for box in people)
+            ]
+            for track in tracks
+        ]
+        for row, index in _max_assignment(gain):
+            if gain[row][index] > 0:
+                owner[index] = tracks[row].track_id
+    pairs = sorted(
+        ((_iou(track.bbox, box), track.track_id, index) for track in tracks for index, box in enumerate(people)),
+        key=lambda pair: (-pair[0], pair[1] not in confirmed, pair[1]),
+    )
+    duplicates = set()
+    for iou, track_id, index in pairs:
+        if iou < _PERSON_IOU or track_id in owner.values() or track_id in duplicates:
+            continue
+        # A few px of jitter must not let a new duplicate box take a confirmed track's person.
+        if track_id in confirmed and owner[index] not in confirmed:
+            track_id, owner[index] = owner[index], track_id
+        duplicates.add(track_id)
+    return set(owner.values()), duplicates
 
 
 def _load_model(device, dtype):
@@ -72,7 +141,7 @@ class _MotipSession:
         self._adapter = adapter
         self._runtime = None
         self._frame_index = 0
-        self._people: set[int] = set()
+        self._people: dict[int, int] = {}  # track id -> update index of its last YOLO person match
         self._input_size = int(config.get("input_size", app_config.TRACKER_INPUT_SIZE))
         self._confirmer = TrackConfirmer(
             confirm_frames=int(config.get("confirm_frames", app_config.TRACK_CONFIRM_FRAMES)),
@@ -107,17 +176,28 @@ class _MotipSession:
                     result["id"].tolist(), result["bbox"].tolist(), result["score"].tolist(), strict=True
                 )
             ]
-        # A track is shown only after YOLO has seen a person on it once. YOLO runs only while
-        # some track is still unverified, so a settled scene costs nothing extra.
-        self._people &= {track.track_id for track in raw}
-        if any(track.track_id not in self._people for track in raw):
-            people = [detection.bbox for detection in self._adapter.detector.detect(frame)]
-            self._people |= {
-                track.track_id for track in raw
-                if any(_iou(track.bbox, box) >= 0.5 for box in people)
-            }
-        raw = [track for track in raw if track.track_id in self._people]
+        # A track is shown while YOLO has seen a person on it within the last _PERSON_MISS_LIMIT
+        # updates. YOLO runs only while some track is unverified or due for a recheck, so a settled
+        # scene costs one YOLO pass every _PERSON_RECHECK updates.
         self._frame_index += 1
+        ids = {track.track_id for track in raw}
+        self._people = {track_id: seen for track_id, seen in self._people.items() if track_id in ids}
+        if any(
+            track.track_id not in self._people
+            or self._frame_index - self._people[track.track_id] >= _PERSON_RECHECK
+            for track in raw
+        ):
+            people = [detection.bbox for detection in self._adapter.detector.detect(frame)]
+            matched, duplicates = _match_people(raw, people, self._people)
+            for track_id in matched:
+                self._people[track_id] = self._frame_index
+            for track_id in duplicates:  # hidden now, not after the _PERSON_MISS_LIMIT grace
+                self._people.pop(track_id, None)
+        self._people = {
+            track_id: seen for track_id, seen in self._people.items()
+            if self._frame_index - seen < _PERSON_MISS_LIMIT
+        }
+        raw = [track for track in raw if track.track_id in self._people]
         return self._confirmer.observe(self._frame_index, raw)
 
     def acknowledge_new_tracks(self, track_ids: list[int]) -> None:

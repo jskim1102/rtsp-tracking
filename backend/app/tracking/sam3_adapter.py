@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import numpy as np
@@ -22,6 +22,11 @@ logger = logging.getLogger("rtsp-tracking.tracking.sam3")
 
 BackendTrack = RawTrack
 
+# HF streaming only prunes tracks inside its hotstart window; older stale ones need this.
+SAM3_MAX_CONSECUTIVE_MISSES = 30
+# Intersection / smaller area: a head-only remnant inside a body has IoU < 0.1 yet duplicates it.
+SAM3_DUPLICATE_CONTAINMENT = 0.8
+
 
 @dataclass(slots=True)
 class _HFSessionHandle:
@@ -30,6 +35,7 @@ class _HFSessionHandle:
     inference_session: Any
     memory_bank_size: int
     next_frame_idx: int = 0
+    miss_counts: dict[int, int] = field(default_factory=dict)
 
 
 class Sam3Backend(Protocol):
@@ -97,6 +103,38 @@ def _prune_list_values(mapping: Any, limit: int) -> None:
     for values in mapping.values():
         if isinstance(values, list) and len(values) > limit:
             del values[:-limit]
+
+
+def _contained_duplicate_ids(
+    object_ids: list[int],
+    masks_by_id: dict,
+    missed_ids: set[int],
+) -> set[int]:
+    """Pick one ID to drop from each pair whose masks mostly contain each other."""
+    ids = sorted(obj_id for obj_id in object_ids if obj_id in masks_by_id)
+    if len(ids) < 2:
+        return set()
+    # Processor output masks are pixel-exclusive, so measure on the model's pre-overlap masks.
+    binary = np.stack(
+        [np.squeeze(_to_numpy(masks_by_id[obj_id])) > 0 for obj_id in ids]
+    ).reshape(len(ids), -1).astype(np.float32)
+    areas = binary.sum(axis=1)
+    overlaps = binary @ binary.T
+    dropped: set[int] = set()
+    for first in range(len(ids)):
+        for second in range(first + 1, len(ids)):
+            older, newer = ids[first], ids[second]
+            if older in dropped or newer in dropped:
+                continue
+            smaller = min(areas[first], areas[second])
+            if smaller <= 0 or overlaps[first, second] / smaller < SAM3_DUPLICATE_CONTAINMENT:
+                continue
+            # Keep the one a detection matched this frame; on a tie keep the older ID.
+            if older in missed_ids and newer not in missed_ids:
+                dropped.add(older)
+            else:
+                dropped.add(newer)
+    return dropped
 
 
 def prune_hf_session_memory(inference_session: Any, memory_bank_size: int) -> None:
@@ -208,6 +246,7 @@ class HFSam3Backend:
 
     def update(self, handle: Any, frame: np.ndarray, ts: float) -> list[BackendTrack]:
         inference_session = handle.inference_session
+        frame_idx = handle.next_frame_idx
         # OpenCV capture is BGR; HF image processors expect RGB.
         rgb = np.ascontiguousarray(frame[:, :, ::-1])
         inputs = self.processor(
@@ -217,7 +256,7 @@ class HFSam3Backend:
         ).to(self.model.device)
         outputs = self.model(
             inference_session=inference_session,
-            frame_idx=handle.next_frame_idx,
+            frame_idx=frame_idx,
             frame=inputs.pixel_values[0],
             reverse=False,
         )
@@ -234,6 +273,12 @@ class HFSam3Backend:
         scores = _to_numpy(_output_value(processed, "scores", [])).reshape(-1)
         masks = _output_value(processed, "masks", [])
         count = min(len(object_ids), len(boxes), len(scores), len(masks))
+        dropped = self._drop_stale_and_duplicate_tracks(
+            handle,
+            frame_idx,
+            outputs,
+            [int(object_ids[index]) for index in range(count)],
+        )
         tracks = [
             BackendTrack(
                 track_id=int(object_ids[index]),
@@ -242,13 +287,49 @@ class HFSam3Backend:
                 score=float(scores[index]),
             )
             for index in range(count)
+            if int(object_ids[index]) not in dropped
         ]
         prune_hf_session_memory(inference_session, handle.memory_bank_size)
         return tracks
 
+    def _drop_stale_and_duplicate_tracks(
+        self,
+        handle: Any,
+        frame_idx: int,
+        outputs: Any,
+        output_ids: list[int],
+    ) -> set[int]:
+        """Remove long-unmatched and contained-duplicate tracks; return their IDs."""
+        unmatched = getattr(handle.inference_session, "unmatched_frame_inds", None) or {}
+        # Read before pruning cuts these lists; HF trk_keep_alive stalls at 29 on partial overlap.
+        missed = {
+            int(obj_id)
+            for obj_id, frame_indices in unmatched.items()
+            if frame_indices and frame_indices[-1] == frame_idx
+        }
+        for obj_id in missed:
+            handle.miss_counts[obj_id] = handle.miss_counts.get(obj_id, 0) + 1
+        for obj_id in output_ids:
+            if obj_id not in missed:
+                handle.miss_counts.pop(obj_id, None)
+        dropped = {
+            obj_id
+            for obj_id, misses in handle.miss_counts.items()
+            if misses >= SAM3_MAX_CONSECUTIVE_MISSES
+        }
+        dropped |= _contained_duplicate_ids(
+            [obj_id for obj_id in output_ids if obj_id not in dropped],
+            _output_value(outputs, "obj_id_to_mask", {}),
+            missed,
+        )
+        for obj_id in sorted(dropped):
+            self.remove_object(handle, obj_id)
+        return dropped
+
     def remove_object(self, handle: Any, track_id: int) -> None:
         inference_session = handle.inference_session
         inference_session.remove_object(track_id, strict=False)
+        getattr(handle, "miss_counts", {}).pop(track_id, None)
 
         for attribute in (
             "obj_id_to_score",

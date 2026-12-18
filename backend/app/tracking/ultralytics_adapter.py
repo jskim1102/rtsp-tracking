@@ -21,6 +21,27 @@ _KINDS = {
     "yolo-bytetrack": "bytetrack.yaml",
 }
 _TRACKER_ID_LOCK = threading.RLock()
+_DUPLICATE_IOA = 0.8
+
+
+def _ioa(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    """Intersection over the smaller box's area."""
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return width * height / smaller
+
+
+def _drop_contained_duplicates(raw: list[RawTrack]) -> list[RawTrack]:
+    # Ultralytics hands out IDs in birth order, so the larger ID is the shorter-lived track.
+    kept: list[RawTrack] = []
+    for item in sorted(raw, key=lambda value: value.track_id):
+        if all(_ioa(item.bbox, other.bbox) < _DUPLICATE_IOA for other in kept):
+            kept.append(item)
+    kept_ids = {item.track_id for item in kept}
+    return [item for item in raw if item.track_id in kept_ids]
 
 
 def _default_tracker_factory(kind: str) -> Any:
@@ -111,10 +132,11 @@ class _UltralyticsSession:
         self._tracker_factory = tracker_factory
         self._id_counter = _NativeIdCounter() if isolate_native_ids else None
         self._tracker = self._new_tracker()
+        self._confirmed_ids: set[int] = set()
         self._confirmer = TrackConfirmer(
             confirm_frames=confirm_frames,
             ttl_frames=ttl_frames,
-            on_expire=lambda _track_id: None,
+            on_expire=self._confirmed_ids.discard,
         )
         self._frame_index = 0
         self._closed = False
@@ -145,19 +167,42 @@ class _UltralyticsSession:
             return np.empty((0, 8), dtype=np.float32)
         return array.reshape(1, -1) if array.ndim == 1 else array
 
+    def _detection_rows(self, conf: np.ndarray, score: np.float32) -> np.ndarray:
+        # The tracker's returned index counts within the high- or low-score list it split detections into.
+        args = getattr(self._tracker, "args", None)
+        if args is None:
+            return np.arange(len(conf))
+        high = args.track_high_thresh
+        if score >= high:
+            return np.flatnonzero(conf >= high)
+        return np.flatnonzero((conf > args.track_low_thresh) & (conf < high))
+
+    def _retire_native_tracks(self, track_ids: set[int]) -> None:
+        # A duplicate left alive in the tracker later takes the person's box under a new ID.
+        stracks = getattr(self._tracker, "tracked_stracks", None)
+        if not track_ids or stracks is None:
+            return
+        for strack in stracks:
+            if strack.track_id in track_ids:
+                strack.mark_removed()
+                self._tracker.removed_stracks.append(strack)
+        self._tracker.tracked_stracks = [s for s in stracks if s.track_id not in track_ids]
+
     def update(self, frame: np.ndarray, ts: float) -> list[Track]:
         if self._closed:
             raise RuntimeError("tracker session is closed")
         detections = self._detector.detect(frame)
-        tracker_output = self._update_tracker(_TrackerDetections(detections), frame)
+        tracker_input = _TrackerDetections(detections)
+        tracker_output = self._update_tracker(tracker_input, frame)
         raw: list[RawTrack] = []
         for row in tracker_output:
             if len(row) < 8:
                 continue
+            rows = self._detection_rows(tracker_input.conf, row[5])
             detection_index = int(row[-1])
-            if detection_index < 0 or detection_index >= len(detections):
+            if detection_index < 0 or detection_index >= len(rows):
                 continue
-            detection = detections[detection_index]
+            detection = detections[rows[detection_index]]
             raw.append(
                 RawTrack(
                     track_id=int(row[4]),
@@ -167,7 +212,16 @@ class _UltralyticsSession:
                 )
             )
         self._frame_index += 1
-        return self._confirmer.observe(self._frame_index, raw)
+        kept = _drop_contained_duplicates(raw)
+        dropped_ids = {item.track_id for item in raw} - {item.track_id for item in kept}
+        # A confirmed person briefly inside another's box keeps their ID for when they step out.
+        self._retire_native_tracks(dropped_ids - self._confirmed_ids)
+        # Hidden confirmed IDs are still on screen, so their TTL must not run out.
+        for track_id in dropped_ids & self._confirmed_ids:
+            self._confirmer.register(self._frame_index, track_id)
+        tracks = self._confirmer.observe(self._frame_index, kept)
+        self._confirmed_ids.update(track.track_id for track in tracks)
+        return tracks
 
     def acknowledge_new_tracks(self, track_ids: list[int]) -> None:
         if not self._closed:
@@ -180,6 +234,7 @@ class _UltralyticsSession:
             self._id_counter.reset()
         self._tracker = self._new_tracker()
         self._confirmer.reset()
+        self._confirmed_ids.clear()
         self._frame_index = 0
 
     def close(self) -> None:

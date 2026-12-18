@@ -17,6 +17,7 @@ class Backend:
     def __init__(self):
         self.removed = []
         self.added = []
+        self.reanchored = []
         self.tracks = []
 
     def create_session(self, camera_id):
@@ -27,6 +28,9 @@ class Backend:
         handle["next"] += 1
         self.added.append((track_id, bbox))
         return track_id
+
+    def reanchor_object(self, handle, track_id, bbox):
+        self.reanchored.append((track_id, bbox))
 
     def propagate(self, handle, frame):
         return self.tracks
@@ -81,7 +85,9 @@ def test_mask_association_newborn_and_ttl():
     # Same declared bbox, mask intersections of exactly 0.1 and 0.5.
     detector.detections = [Detection(bbox, 1., polygon(0, 0))]
     track, = session.update(None, 1)
-    assert track.is_new and session.unmatched_tracks == {0} and len(backend.added) == 1
+    # IoU 0.1 on the box the track was born on is a drifted mask: re-anchor it, no new ID.
+    assert track.is_new and session.unmatched_tracks == set() and len(backend.added) == 1
+    assert backend.reanchored == [(0, bbox)]
     session.acknowledge_new_tracks([0])
     detector.detections = [Detection(bbox, 1., polygon(0, 4)), Detection(bbox, 0.71, polygon(12, 18))]
     assert not session.update(None, 2)[0].is_new

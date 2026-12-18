@@ -187,6 +187,19 @@ def _resize_for_inference(frame: np.ndarray, imgsz: int = INFERENCE_IMGSZ) -> np
     return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
 
+# Per-camera tracker event log length; a reader that falls further behind misses the oldest.
+_TRACKER_EVENT_LOG_MAX = 256
+
+
+class TrackerEventCursor:
+    """One reader's (WS connection's) position in a camera's tracker event log."""
+
+    __slots__ = ("seq",)
+
+    def __init__(self, seq: int = 0) -> None:
+        self.seq = seq
+
+
 class StreamManager:
     """비디오 소스(웹캠/IP CAM) + 추론 워커 통합 관리.
 
@@ -246,8 +259,16 @@ class StreamManager:
 
         # fix19: worker 프로세스 사망 감지 watchdog — 마지막 respawn monotonic 시각(백오프 기준).
         self._last_worker_respawn: float = 0.0
-        self._tracker_events: dict[str, list[dict[str, object]]] = {}
+        # camera → [(seq, event)]: every WS connection reads it through its own cursor (no pop).
+        self._tracker_events: dict[str, list[tuple[int, dict[str, object]]]] = {}
         self._tracker_events_lock = threading.Lock()
+        self._tracker_event_seq = 0
+        self._tracker_event_cursors: dict[str, TrackerEventCursor] = {}
+        # Serialises session resets with the gallery save so a reset never lands between
+        # the generation check, observe_with_ack and the new_track event append.
+        self._tracker_session_lock = threading.RLock()
+        # source_id → in-flight replace_source count: frames are held until the old session is reset.
+        self._switching_sources: dict[str, int] = {}
 
         # lifecycle edge는 interval을 직접 쓰지 않고 dispatch autotuner의 즉시 tick만 요청한다.
         self._tune_requested = True
@@ -345,9 +366,15 @@ class StreamManager:
                     # 곧 speed-up하면 setter가 다음 deadline을 앞으로 당긴다.
                     inference_interval=self._max_interval,
                 )
+                cap.on_reconnect = self._on_decoder_reconnected
                 self._captures[source_id] = cap
+            take_ended = getattr(cap, "take_ended_by_itself", None)
+            restarted = callable(take_ended) and take_ended()
             cap.acquire_viewer()   # 증가를 get/create 와 원자적으로 (락 하)
             target = cap
+        if restarted:
+            # The loop died on its own while viewers stayed; don't join the gap to the old session.
+            self._reset_tracker_session(source_id, "capture_restarted")
         ok = target._ensure_running()
         # orphan(기동 중 remove/replace) 또는 open 실패 → 증가분을 '현재 엔트리'에서 되돌린다.
         rollback_thread = None
@@ -391,11 +418,8 @@ class StreamManager:
         if thread is not None:
             thread.join(timeout=5)
         if became_idle:
-            with self._results_lock:
-                self._latest_results.pop(source_id, None)
-            gallery = getattr(self, "_gallery", None)
-            if gallery is not None:
-                gallery.mark_camera_inactive(source_id)
+            # 캡처가 멈춘 공백 뒤 옛 session 을 이어 쓰면 유령 트랙·ID 가로채기가 난다.
+            self._reset_tracker_session(source_id, "capture_stopped")
         self._recompute_cadence()
 
     def replace_source(self, source_id: str, new_source: SourceType) -> bool:
@@ -413,6 +437,7 @@ class StreamManager:
         NOTE(accept): 옛 스레드가 force_stop 직전에 워커에 제출한 프레임이 dispatch 루프에서 pop 이후
         다시 캐시될 수 있어 새 카메라 WS가 ~1 추론간격 동안 옛 마스크를 볼 수 있다 — transient 수용.
         """
+        self._ensure_tracker_event_state()
         with self._lock:
             old = self._captures.get(source_id)
             if old is not None and old.source == new_source:
@@ -428,14 +453,27 @@ class StreamManager:
                 frame_callback=self._submit_frame,
                 inference_interval=self._max_interval,
             )
+            new.on_reconnect = self._on_decoder_reconnected
             if old is not None:
                 new.adopt_viewers(old.ref_count)   # 뷰어 수 원자 이관 (idle 신설이면 ref-0 유지)
+                # A viewer may start `new` during old.force_stop: hold its frames until the reset.
+                self._switching_sources[source_id] = self._switching_sources.get(source_id, 0) + 1
             self._captures[source_id] = new    # 엔트리 원자 교체/신설 (부재 창 없음)
         if old is not None:
-            old.force_stop()
-            with self._results_lock:
-                self._latest_results.pop(source_id, None)  # 옛 카메라 검출 잔상 제거
-        new._ensure_running()                  # ref>0 이면 1회 open, ref-0(idle 신설)이면 미기동
+            try:
+                old.force_stop()
+                with self._results_lock:
+                    self._latest_results.pop(source_id, None)  # 옛 카메라 검출 잔상 제거
+                # 축소 뒤 크기가 같으면 해상도 fence 가 못 잡으므로 다른 장면을 옛 session 에 잇지 않게 끊는다.
+                self._reset_tracker_session(source_id, "source_changed")
+            finally:
+                with self._lock:
+                    remaining = self._switching_sources.get(source_id, 1) - 1
+                    if remaining > 0:
+                        self._switching_sources[source_id] = remaining
+                    else:
+                        self._switching_sources.pop(source_id, None)
+        new._ensure_running()                 # ref>0 이면 1회 open, ref-0(idle 신설)이면 미기동
         # 기동 중 remove/재replace 로 엔트리가 바뀌었으면 방금 만든 new 는 orphan → 정리.
         orphan = None
         with self._lock:
@@ -479,6 +517,7 @@ class StreamManager:
         self._ensure_tracker_event_state()
         with self._tracker_events_lock:
             self._tracker_events.pop(source_id, None)
+            self._tracker_event_cursors.pop(source_id, None)
         gallery = getattr(self, "_gallery", None)
         if gallery is not None:
             gallery.mark_camera_inactive(source_id)
@@ -490,6 +529,14 @@ class StreamManager:
             self._tracker_events_lock = threading.Lock()
         if not hasattr(self, "_tracker_events"):
             self._tracker_events = {}
+        if not hasattr(self, "_tracker_event_seq"):
+            self._tracker_event_seq = 0
+        if not hasattr(self, "_tracker_event_cursors"):
+            self._tracker_event_cursors = {}
+        if not hasattr(self, "_tracker_session_lock"):
+            self._tracker_session_lock = threading.RLock()
+        if not hasattr(self, "_switching_sources"):
+            self._switching_sources = {}
 
     def _recompute_cadence(self) -> None:
         """lifecycle edge에서 autotuner의 다음 tick을 즉시 요청한다.
@@ -692,6 +739,10 @@ class StreamManager:
 
         prompt와 확인 임계값은 tracker 환경설정이 소유하며 요청별 override는 없다.
         """
+        self._ensure_tracker_event_state()
+        with self._lock:
+            if self._switching_sources.get(source_id):
+                return  # replace_source has not reset the old URL's session yet
         status = self._worker.get_status()
         if not status.get("enabled", True):
             return
@@ -758,6 +809,24 @@ class StreamManager:
         self._emit_tracker_reset("worker_respawn")
         self._worker.start()
 
+    def _reset_tracker_session(self, source_id: str, reason: str) -> None:
+        """카메라 하나의 tracker session 을 새로 시작한다 (generation fence + 갤러리 비우기)."""
+        self._ensure_tracker_event_state()
+        with self._tracker_session_lock:
+            worker = getattr(self, "_worker", None)
+            remove_tracker_source = getattr(worker, "remove_source", None)
+            if callable(remove_tracker_source) and not remove_tracker_source(source_id):
+                logger.error(
+                    "Tracker session reset enqueue failed: camera=%s reason=%s",
+                    source_id,
+                    reason,
+                )
+            # 새 session 은 ID 를 다시 매기므로 갤러리 (camera, id) 키를 같이 비워야 새 트랙이 안 숨는다.
+            self._emit_tracker_reset(reason, camera_ids=[source_id])
+
+    def _on_decoder_reconnected(self, source_id: str) -> None:
+        self._reset_tracker_session(source_id, "decoder_reconnected")
+
     def _emit_tracker_reset(
         self,
         reason: str,
@@ -770,6 +839,11 @@ class StreamManager:
             "tracker_switch",
             "resolution_changed",
             "manual_reset",
+            "capture_stopped",
+            "source_changed",
+            "inference_resumed",
+            "decoder_reconnected",
+            "capture_restarted",
         }:
             raise ValueError(f"invalid tracker_reset reason: {reason}")
         if camera_ids is None:
@@ -782,31 +856,74 @@ class StreamManager:
                     for camera_id in camera_ids
                     if camera_id in self._captures
                 ]
-        with self._results_lock:
-            for camera_id in affected_camera_ids:
-                self._latest_results.pop(camera_id, None)
-        gallery = getattr(self, "_gallery", None)
-        if gallery is not None:
-            if reason in {"tracker_switch", "manual_reset"}:
-                gallery.reset()
-            else:
-                gallery.clear_cameras(affected_camera_ids)
         self._ensure_tracker_event_state()
-        with self._tracker_events_lock:
-            for camera_id in affected_camera_ids:
-                self._tracker_events[camera_id] = [
-                    {
-                        "type": "tracker_reset",
-                        "camera_id": camera_id,
-                        "reason": reason,
-                    }
-                ]
+        with self._tracker_session_lock:
+            with self._results_lock:
+                for camera_id in affected_camera_ids:
+                    self._latest_results.pop(camera_id, None)
+            gallery = getattr(self, "_gallery", None)
+            if gallery is not None:
+                if reason in {"tracker_switch", "manual_reset"}:
+                    gallery.reset()
+                else:
+                    gallery.clear_cameras(affected_camera_ids)
+            with self._tracker_events_lock:
+                for camera_id in affected_camera_ids:
+                    # A reset drops the previous generation's unread events for every reader.
+                    self._append_tracker_events_locked(
+                        camera_id,
+                        [
+                            {
+                                "type": "tracker_reset",
+                                "camera_id": camera_id,
+                                "reason": reason,
+                            }
+                        ],
+                        replace=True,
+                    )
 
-    def drain_tracker_events(self, source_id: str) -> list[dict[str, object]]:
-        """phase4 WS bridge가 소비할 camera별 reset 이벤트 큐."""
+    def _append_tracker_events_locked(
+        self,
+        camera_id: str,
+        events: list[dict[str, object]],
+        *,
+        replace: bool = False,
+    ) -> None:
+        """Under _tracker_events_lock: append events with a monotonically increasing seq (bounded log)."""
+        log = [] if replace else self._tracker_events.setdefault(camera_id, [])
+        for event in events:
+            self._tracker_event_seq += 1
+            log.append((self._tracker_event_seq, event))
+        excess = len(log) - _TRACKER_EVENT_LOG_MAX
+        if excess > 0:
+            # Keep the leading tracker_reset: a reader that fell behind must still see the generation change.
+            keep = 1 if log[0][1].get("type") == "tracker_reset" else 0
+            del log[keep:keep + excess]
+        self._tracker_events[camera_id] = log
+
+    def open_tracker_event_cursor(self, source_id: str) -> TrackerEventCursor:
+        """One per WS connection: skips events already queued, reads every later one."""
         self._ensure_tracker_event_state()
         with self._tracker_events_lock:
-            events = self._tracker_events.pop(source_id, [])
+            return TrackerEventCursor(self._tracker_event_seq)
+
+    def drain_tracker_events(
+        self,
+        source_id: str,
+        cursor: TrackerEventCursor | None = None,
+    ) -> list[dict[str, object]]:
+        """Return the camera's events after `cursor` and advance it; nothing is popped, so every
+        WS connection gets every event. Without a cursor a shared per-camera cursor is used."""
+        self._ensure_tracker_event_state()
+        with self._tracker_events_lock:
+            if cursor is None:
+                cursor = self._tracker_event_cursors.setdefault(source_id, TrackerEventCursor())
+            events = [
+                event
+                for seq, event in self._tracker_events.get(source_id, ())
+                if seq > cursor.seq
+            ]
+            cursor.seq = self._tracker_event_seq
         return events
 
     def _record_results(self, results: list[InferenceResult]) -> None:
@@ -863,40 +980,44 @@ class StreamManager:
         gallery = getattr(self, "_gallery", None)
         if gallery is None:
             return
+        self._ensure_tracker_event_state()
         for result in accepted_results:
-            if not generation_is_current(result):
-                with self._results_lock:
-                    if self._latest_results.get(result.source_id) is result:
-                        self._latest_results.pop(result.source_id, None)
-                continue
-            observation = gallery.observe_with_ack(result)
-            with self._lock:
-                if result.source_id not in self._captures:
-                    gallery.discard_tracks(
-                        result.source_id,
-                        observation.created_track_ids,
-                    )
+            # Check, save, ack and event append under the reset lock: a reset cannot land in between
+            # (lock order session -> _lock -> events, the same as _reset_tracker_session).
+            with self._tracker_session_lock:
+                if not generation_is_current(result):
+                    with self._results_lock:
+                        if self._latest_results.get(result.source_id) is result:
+                            self._latest_results.pop(result.source_id, None)
                     continue
+                observation = gallery.observe_with_ack(result)
+                with self._lock:
+                    if result.source_id not in self._captures:
+                        gallery.discard_tracks(
+                            result.source_id,
+                            observation.created_track_ids,
+                        )
+                        continue
 
-                acknowledge = getattr(self._worker, "acknowledge_tracks", None)
-                if observation.acknowledged_track_ids and callable(acknowledge):
-                    acknowledged = acknowledge(
-                        result.source_id,
-                        observation.acknowledged_track_ids,
-                        generation=result.tracker_generation,
-                    )
-                    if not acknowledged:
-                        logger.warning(
-                            "Track gallery acknowledgement will retry: camera=%s ids=%s",
+                    acknowledge = getattr(self._worker, "acknowledge_tracks", None)
+                    if observation.acknowledged_track_ids and callable(acknowledge):
+                        acknowledged = acknowledge(
                             result.source_id,
                             observation.acknowledged_track_ids,
+                            generation=result.tracker_generation,
                         )
-                if observation.events:
-                    self._ensure_tracker_event_state()
-                    with self._tracker_events_lock:
-                        self._tracker_events.setdefault(result.source_id, []).extend(
-                            observation.events
-                        )
+                        if not acknowledged:
+                            logger.warning(
+                                "Track gallery acknowledgement will retry: camera=%s ids=%s",
+                                result.source_id,
+                                observation.acknowledged_track_ids,
+                            )
+                    if observation.events:
+                        self._ensure_tracker_event_state()
+                        with self._tracker_events_lock:
+                            self._append_tracker_events_locked(
+                                result.source_id, observation.events
+                            )
 
     def _dispatch_loop(self) -> None:
         """worker.out_q → _latest_results 캐시 + worker 사망 watchdog(fix19). 별도 스레드.
@@ -973,6 +1094,12 @@ class StreamManager:
         logger.info("GPU utilization target=%.0f%%", clamped * 100.0)
 
     def set_inference_enabled(self, enabled: bool) -> None:
+        if enabled and not self._worker.get_status().get("enabled", True):
+            # OFF 공백을 옛 session 메모리로 잇지 않게 제출 재개 전에 새로 시작한다.
+            with self._lock:
+                camera_ids = list(self._captures)
+            for camera_id in camera_ids:
+                self._reset_tracker_session(camera_id, "inference_resumed")
         self._worker.set_enabled(enabled)
         if not enabled:
             # OFF 시 캐시 비워서 raw 프레임으로 회귀
@@ -1027,6 +1154,11 @@ class StreamManager:
 
     def set_source_inference_enabled(self, source_id: str, enabled: bool) -> None:
         """source_id의 추론 ON/OFF. OFF 시 기존 결과 캐시를 비워 마스크를 즉시 지운다."""
+        with self._per_source_lock:
+            resumed = enabled and not self._per_source_enabled.get(source_id, True)
+        if resumed:
+            # OFF 공백을 옛 session 메모리로 잇지 않게 제출 재개 전에 새로 시작한다.
+            self._reset_tracker_session(source_id, "inference_resumed")
         with self._per_source_lock:
             self._per_source_enabled[source_id] = enabled
         if not enabled:

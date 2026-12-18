@@ -72,6 +72,12 @@ class _Motion:
         return masks[:, :, pick], scores[:, :, pick], tokens[:, :, pick], object_logit + 1
 
 
+@dataclass(frozen=True, slots=True)
+class _Sam2Track(BackendTrack):
+    # Matching reads every piece; the polygon keeps only the largest outline.
+    mask: Any = field(default=None, compare=False, repr=False)
+
+
 @dataclass
 class _Object:
     session: Any
@@ -163,13 +169,24 @@ class Sam2Backend:
             mask = interpolate(output.pred_masks.float(), (self.side, self.side), mode="bilinear", align_corners=False)
             mask = mask[:, :, :self.input_size, :self.input_size]
             mask = interpolate(mask, handle.shape, mode="bilinear", align_corners=False)
-            polygon = _mask_polygon((mask > 0).byte())
+            binary = (mask[0, 0] > 0).byte().cpu().numpy()
+            polygon = _mask_polygon(binary)
             if polygon is None:
                 return None
             x, y, w, h = cv2.boundingRect(np.asarray(polygon, np.int32))
-            return BackendTrack(track_id, (x, y, x + w, y + h), polygon, score)
+            return _Sam2Track(track_id, (x, y, x + w, y + h), polygon, score, binary)
 
     def add_object(self, handle, bbox) -> int:
+        track_id = handle.next_id
+        self._prompt(handle, track_id, bbox)
+        handle.next_id += 1
+        return track_id
+
+    def reanchor_object(self, handle, track_id, bbox):
+        # A box re-added to a tracked frame is stored as non-conditioning memory and pruned; a fresh session keeps it.
+        self._prompt(handle, track_id, bbox)
+
+    def _prompt(self, handle, track_id, bbox):
         if handle.pixels is None:
             raise ValueError("propagate a frame before adding a SAM2 prompt")
         session = self.processor.init_video_session(
@@ -179,8 +196,6 @@ class Sam2Backend:
         if handle.cache is None:
             handle.cache = session.cache
         session.cache = handle.cache
-        track_id = handle.next_id
-        handle.next_id += 1
         self.processor.add_inputs_to_inference_session(
             session, frame_idx=handle.frame_idx, obj_ids=track_id,
             input_boxes=[[list(bbox)]], original_size=handle.shape,
@@ -188,7 +203,6 @@ class Sam2Backend:
         obj = _Object(session, _Motion() if self.motion else None)
         self._step(handle, track_id, obj)
         handle.objects[track_id] = obj
-        return track_id
 
     def remove_object(self, handle, track_id):
         handle.objects.pop(track_id, None)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import ceil
 from pickle import UnpicklingError
 from typing import Any
@@ -21,6 +21,8 @@ class Detection:
     bbox: tuple[int, int, int, int]
     score: float
     polygon: list[tuple[int, int]] | None
+    # Matching reads every piece; the polygon keeps only the largest outline.
+    mask: np.ndarray | None = field(default=None, compare=False, repr=False)
 
 
 def _load_yolo_model(model_path: str) -> Any:
@@ -100,7 +102,7 @@ class YoloSegDetector:
         for index in range(count):
             if int(classes[index]) != 0:
                 continue
-            polygon = None
+            polygon = binary = None
             if mask_values.ndim == 3 and index < len(mask_values):
                 mask = mask_values[index]
                 if mask.shape != frame_bgr.shape[:2]:
@@ -111,7 +113,8 @@ class YoloSegDetector:
                         (frame_bgr.shape[1], frame_bgr.shape[0]),
                         interpolation=cv2.INTER_NEAREST,
                     )
-                polygon = _mask_polygon(mask)
+                binary = mask > 0
+                polygon = _mask_polygon(binary)
             detections.append(
                 Detection(
                     bbox=tuple(
@@ -119,6 +122,7 @@ class YoloSegDetector:
                     ),
                     score=float(scores[index]),
                     polygon=polygon,
+                    mask=binary,
                 )
             )
         return detections
