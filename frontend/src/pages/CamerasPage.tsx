@@ -58,12 +58,16 @@ export default function CamerasPage() {
     DEFAULT_GPU_UTIL_TARGET_PCT
   );
   const [gpuUtilDutyPct, setGpuUtilDutyPct] = useState(0);
+  const [gpuDevice, setGpuDevice] = useState("");
   const gpuUtilInitializedRef = useRef(false);
   const gpuUtilUserTouchedRef = useRef(false);
   const gpuUtilUpdaterRef = useRef<GpuUtilTargetUpdater | null>(null);
 
   // 카메라별 추적 ON/OFF. 전역 tracker 선택 상태는 TrackerSwitchBar가 소유한다.
   const [enabled, setEnabled] = useState<Record<string, boolean>>({});
+  const [toggling, setToggling] = useState<Record<string, boolean>>({});
+  // 카메라별 최신 조회만 반영한다. 저장을 시작하면 이전 조회는 무효다.
+  const inferenceRequests = useRef(new Map<string, symbol | "saving">());
   const [trackEvents, setTrackEvents] = useState<TrackEventEnvelope[]>([]);
   const trackEventSequenceRef = useRef(0);
 
@@ -118,8 +122,9 @@ export default function CamerasPage() {
       try {
         const response = await fetch(`/api/inference/config`);
         if (!response.ok) return;
-        const rawConfig = (await response.json()) as Partial<GpuUtilConfigStatus>;
+        const rawConfig = (await response.json()) as Partial<GpuUtilConfigStatus> & { device?: string };
         if (cancelled) return;
+        setGpuDevice(rawConfig.device?.startsWith("GPU ") ? rawConfig.device : "");
         const config = normalizeGpuUtilConfig(
           rawConfig,
           DEFAULT_GPU_UTIL_TARGET_PCT / 100
@@ -175,26 +180,27 @@ export default function CamerasPage() {
 
   // 승계 backend에서 카메라별 ON/OFF만 로드한다. tracker 선택은 전역 /api/tracker가 소유한다.
   useEffect(() => {
-    if (cams.length === 0) return;
-    let cancelled = false;
-    async function fetchAll() {
-      const entries = await Promise.all(
-        cams.map(async (cam) => {
-          try {
-            const response = await fetch(`/api/ipcams/${cam.stream_key}/inference`);
-            if (!response.ok) return [cam.stream_key, false] as const;
-            const data = (await response.json()) as { enabled?: boolean };
-            return [cam.stream_key, !!data.enabled] as const;
-          } catch {
-            return [cam.stream_key, false] as const;
-          }
-        })
-      );
-      if (!cancelled) setEnabled(Object.fromEntries(entries));
+    const requests = inferenceRequests.current;
+    const read = Symbol();
+    async function load(streamKey: string) {
+      if (requests.get(streamKey) === "saving") return;
+      requests.set(streamKey, read);
+      try {
+        const response = await fetch(`/api/ipcams/${streamKey}/inference`);
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (typeof data?.enabled !== "boolean") throw new Error();
+        if (requests.get(streamKey) !== read) return;
+        setEnabled((prev) => ({ ...prev, [streamKey]: data.enabled }));
+      } catch {
+        if (requests.get(streamKey) === read) setError("추론 설정을 불러오지 못했습니다.");
+      }
     }
-    void fetchAll();
+    for (const cam of cams) void load(cam.stream_key);
     return () => {
-      cancelled = true;
+      for (const { stream_key } of cams) {
+        if (requests.get(stream_key) === read) requests.delete(stream_key);
+      }
     };
   }, [cams]);
 
@@ -219,17 +225,26 @@ export default function CamerasPage() {
   }, []);
 
   const toggleInference = async (streamKey: string, on: boolean) => {
-    setEnabled((prev) => ({ ...prev, [streamKey]: on })); // 낙관적 업데이트
+    const requests = inferenceRequests.current;
+    if (requests.get(streamKey) === "saving") return;
+    requests.set(streamKey, "saving");
+    setToggling((prev) => ({ ...prev, [streamKey]: true }));
+    setError("");
     try {
       const r = await fetch(`/api/ipcams/${streamKey}/inference`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: on }),
       });
+      if (!r.ok) throw new Error();
       const data = await r.json();
-      setEnabled((prev) => ({ ...prev, [streamKey]: !!data.enabled }));
+      if (data?.enabled !== on) throw new Error();
+      setEnabled((prev) => ({ ...prev, [streamKey]: on }));
     } catch {
-      setEnabled((prev) => ({ ...prev, [streamKey]: !on }));
+      setError("추론 설정을 저장하지 못했습니다.");
+    } finally {
+      requests.delete(streamKey);
+      setToggling((prev) => ({ ...prev, [streamKey]: false }));
     }
   };
 
@@ -371,6 +386,7 @@ export default function CamerasPage() {
                 <td>
                   <SegmentedToggle
                     enabled={camEnabled}
+                    disabled={toggling[cam.stream_key]}
                     onChange={(on) => toggleInference(cam.stream_key, on)}
                   />
                 </td>
@@ -417,7 +433,7 @@ export default function CamerasPage() {
           <output htmlFor="gpu-util-target">{gpuUtilTargetPct}%</output>
         </div>
         <div className="gpu-util-duty" aria-live="polite">
-          <span>현재 측정</span>
+          <span>{gpuDevice || "현재 측정"}</span>
           <strong>{gpuUtilDutyPct.toFixed(0)}%</strong>
         </div>
       </section>

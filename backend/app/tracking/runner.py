@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import os
 import pickle
+import platform
 import queue
 import threading
 import time
@@ -236,9 +238,16 @@ def _tracker_worker_main(
     control_q: Any,
     stop_event: Any,
     adapter_factory: Callable[[dict], TrackerAdapter] | None,
+    gpu_uuid=None,
 ) -> None:
     worker_logger = logging.getLogger("rtsp-tracking.tracking.runner.child")
     try:
+        if gpu_uuid is not None:
+            import runpy
+
+            if not runpy.run_path("/home/kim/harness/engine/host.py")["bind_gpu"](gpu_uuid, stop_event):
+                return
+            adapter_config["device"] = "cuda:0"
         adapter = _build_adapter(tracker_name, adapter_config, adapter_factory)
     except Exception as exc:
         message = f"tracker startup failed ({tracker_name}): {exc}"
@@ -355,6 +364,11 @@ class TrackerRunner:
         self._adapter_config.update(adapter_config or {})
         self._adapter_factory = adapter_factory
         self._ctx = mp.get_context(mp_start_method)
+        self._gpu = None
+        if self._adapter_factory is None and self._adapter_config.get("device") != "cpu" and (platform.node().partition(".")[0] == "deepi-a6000" or os.getenv("HARNESS_PINNED_GPU")):
+            import runpy
+
+            self._gpu = runpy.run_path("/home/kim/harness/engine/host.py")["GpuPool"](self._ctx)
         self._pending_sources_max = max(
             1,
             int(pending_sources_max or config.TRACKER_PENDING_SOURCES_MAX),
@@ -434,12 +448,19 @@ class TrackerRunner:
                         self._control_q,
                         self._stop_event,
                         self._adapter_factory,
+                        self._gpu.add(self) if self._gpu else None,
                     ),
                     daemon=True,
                     name=f"tracker-{self.model_name}",
                 )
                 self._ready = False
-                self._proc.start()
+                try:
+                    self._proc.start()
+                except Exception:
+                    if self._gpu:
+                        self._gpu.discard(self)
+                    self._proc = None
+                    raise
                 self._running = True
                 logger.info(
                     "Tracker worker started: tracker=%s pid=%s",
@@ -476,6 +497,8 @@ class TrackerRunner:
                     )
                     proc.terminate()
                     proc.join(timeout=1)
+            if self._gpu:
+                self._gpu.discard(self)
             with self._lock:
                 self._proc = None
                 self._in_q = None
@@ -763,7 +786,7 @@ class TrackerRunner:
             return {
                 "enabled": self._enabled,
                 "model": self.model_name,
-                "device": self.device or "auto",
+                "device": (self._gpu.status if self._gpu else "") or self.device or "auto",
                 "last_error": self._last_error,
                 # False only while a started worker is still downloading/loading its model.
                 "ready": self._ready or not self._running,

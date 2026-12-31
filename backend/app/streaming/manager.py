@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import platform
 import threading
 import time
 from dataclasses import dataclass
@@ -39,6 +41,7 @@ from app.tracking.gallery import TrackGallery
 
 logger = logging.getLogger("rtsp-tracking.streaming.manager")
 
+_ON_DEMAND = bool(platform.node().partition(".")[0] == "deepi-a6000" or os.getenv("HARNESS_PINNED_GPU"))
 INFERENCE_IMGSZ = TRACKER_INPUT_SIZE
 GPU_UTIL_TARGET_DEFAULT = 0.85
 GPU_UTIL_TARGET_MIN = 0.1
@@ -279,14 +282,15 @@ class StreamManager:
     # ── lifecycle ────────────────────────────────────────────────
 
     def startup(self) -> None:
-        """워커 + dispatch 스레드 기동."""
-        self._worker.start()
+        """공유 PC에서는 첫 추론 요청까지 추적기 기동을 미룬다."""
+        if not _ON_DEMAND:
+            self._worker.start()
         self._dispatch_running = True
         self._dispatch_thread = threading.Thread(
             target=self._dispatch_loop, daemon=True, name="inference-dispatch"
         )
         self._dispatch_thread.start()
-        logger.info("StreamManager started (inference worker + dispatch)")
+        logger.info("StreamManager started (on-demand tracker=%s)", _ON_DEMAND)
 
     def shutdown(self) -> None:
         """모든 캡처 + 워커 + dispatch 정리."""
@@ -573,20 +577,15 @@ class StreamManager:
         )
         return True
 
-    def _run_autotune(self) -> bool:
-        """worker 실측 용량과 source fps snapshot으로 capture cadence를 갱신."""
+    def _active_sources(self) -> list[tuple[str, VideoCaptureThread]]:
         with self._lock:
             active = [(sid, cap) for sid, cap in self._captures.items() if cap.is_running]
-        if not active:
-            return False
-
         with self._per_source_lock:
-            enabled = dict(self._per_source_enabled)
-        active = [
-            (sid, cap)
-            for sid, cap in active
-            if enabled.get(sid, True)
-        ]
+            return [(sid, cap) for sid, cap in active if self._per_source_enabled.get(sid, True)]
+
+    def _run_autotune(self) -> bool:
+        """worker 실측 용량과 source fps snapshot으로 capture cadence를 갱신."""
+        active = self._active_sources()
         if not active:
             return False
 
@@ -1027,13 +1026,23 @@ class StreamManager:
         UnpicklingError 를 던질 수 있고, 그러면 이 스레드가 죽어 결과캐싱+watchdog 이 함께 죽는다
         (watchdog 이 감시하던 바로 그 죽음에 자신이 피살). 어떤 예외든 살아남아야 한다(watchdog 계약).
         """
+        worker_requested = not _ON_DEMAND
         next_worker_check = 0.0
         next_tune_ts = 0.0
         while self._dispatch_running:
             try:
                 # worker 사망 감지 — drain 정상경로와 독립, ~5s 주기 게이트로 저부하.
                 nowm = time.monotonic()
-                if nowm >= next_worker_check:
+                if _ON_DEMAND and (self._tune_requested or nowm >= next_tune_ts):
+                    needed = bool(self._active_sources()) and self._worker.get_status()["enabled"]
+                    if needed and not worker_requested:
+                        worker_requested = True
+                        self._last_worker_respawn = nowm  # 기동 실패도 watchdog 백오프 적용
+                        self._worker.start()
+                    elif worker_requested and not needed:
+                        self._worker.stop()
+                        worker_requested = False
+                if worker_requested and nowm >= next_worker_check:
                     next_worker_check = nowm + 5.0
                     self._maybe_respawn_worker()
 

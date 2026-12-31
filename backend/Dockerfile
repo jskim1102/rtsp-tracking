@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # rtsp-tracking backend — FastAPI + mediamtx control plane + tracker 프로세스 + RTSP 캡처.
-# 베이스: python:3.11-slim (Debian slim), Linux 전용.
+# 베이스: python:3.12-slim-trixie (Debian slim), Linux 전용.
 # 의존성: pip + requirements.txt (torch+CUDA cu12 휠 포함 → 이미지 ~3GB, GPU/CPU 양용).
 
-FROM python:3.11-slim
+FROM python:3.12-slim-trixie
 
 # -----------------------------------------------------------------------------
 # 시스템 패키지

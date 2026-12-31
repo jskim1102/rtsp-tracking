@@ -1,9 +1,22 @@
 services:
   backend:
+    environment:
+      HARNESS_PINNED_GPU: "${HARNESS_GPU_UUID:-none}"
+    configs:
+      - source: harness_gpu_check
+        target: /home/kim/harness/engine/host.py
+      - source: harness_gpu_lock
+        target: /home/kim/.cache/harness-gpu/${HARNESS_GPU_UUID:-none}
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              device_ids: ["${HARNESS_GPU_UUID:-none}"]
               capabilities: [gpu]
+
+configs:
+  harness_gpu_check:
+    file: /home/kim/harness/engine/host.py
+  harness_gpu_lock:
+    file: /home/kim/.cache/harness-gpu/${HARNESS_GPU_UUID:-none}

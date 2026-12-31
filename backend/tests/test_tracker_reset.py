@@ -179,3 +179,48 @@ def test_remove_capture_releases_the_child_tracker_session():
     manager.remove_capture("cam-a")
 
     assert worker.removed_sources == ["cam-a"]
+
+def test_shared_host_runs_one_worker_only_while_inference_has_viewers(monkeypatch):
+    from unittest.mock import Mock
+    from app.streaming import manager as mod
+
+    monkeypatch.setattr(mod, "_ON_DEMAND", True)
+    monkeypatch.setattr(mod.threading, "Thread", Mock())
+    manager = StreamManager()
+    worker = manager._worker = Mock()
+    manager.startup()
+    worker.start.assert_not_called()
+    monkeypatch.setattr(manager, "_run_autotune", lambda: False)
+    events = []
+    worker.start.side_effect = lambda: events.append("start")
+    worker.stop.side_effect = lambda: events.append("stop")
+    worker.is_alive.return_value = True
+
+    # Collect one dispatch tick per lifecycle edge, including a second viewer.
+    states = iter([
+        (True, {}, {}),
+        (True, {"a": True}, {"a": False}),
+        (True, {"a": True}, {"a": True}),
+        (True, {"a": True, "b": True}, {}),
+        (True, {"a": False, "b": True}, {}),
+        (False, {"b": True}, {}),
+        (True, {"b": True}, {}),
+        (True, {"b": False}, {}),
+    ])
+
+    def advance():
+        state = next(states, None)
+        if state is None:
+            manager._dispatch_running = False
+            return []
+        enabled, caps, manager._per_source_enabled = state
+        worker.get_status.return_value = {"enabled": enabled}
+        manager._captures = {k: SimpleNamespace(is_running=v) for k, v in caps.items()}
+        manager._recompute_cadence()
+        return []
+
+    worker.drain_results.return_value = []
+    monkeypatch.setattr(mod.time, "sleep", lambda _: advance())
+    advance()
+    manager._dispatch_loop()
+    assert events == ["start", "stop", "start", "stop"]

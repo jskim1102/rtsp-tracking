@@ -76,7 +76,8 @@ class YoloSegDetector:
             frame_bgr,
             classes=[0],
             conf=self.conf,
-            device=self.device,
+            # 물리 GPU를 UUID로 제한했을 때 Ultralytics가 번호 0으로 덮어쓰지 않게 한다.
+            device=None if self.device == "cuda:0" and os.getenv("CUDA_VISIBLE_DEVICES", "").startswith("GPU-") else self.device,
             half=self.device.startswith("cuda"),
             imgsz=self.imgsz,
             retina_masks=True,

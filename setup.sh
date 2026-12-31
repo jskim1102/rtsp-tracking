@@ -3,6 +3,8 @@
 # 다시 실행해도 안전하다: 이미 채운 .env 값은 그대로 두고, 새 버전 이미지를 받아 다시 켠다.
 # 윈도우 PC 에서는 setup.cmd 를 더블클릭한다 (같은 순서로 같은 일을 한다).
 set -euo pipefail
+umask 077
+python3 -IB "$HOME/harness/engine/host.py" docker
 cd "$(dirname "$0")"
 
 step() { printf '\n▶ %s\n' "$*"; }
@@ -16,7 +18,7 @@ command -v docker >/dev/null 2>&1 \
   || die "Docker 가 없어요. https://docs.docker.com/get-docker/ 에서 설치한 뒤 다시 실행하세요."
 if ! out=$(docker info 2>&1); then
   case "$out" in
-    *"permission denied"*) die "이 사용자는 Docker 권한이 없어요. 'sudo usermod -aG docker \$USER' 실행 후 다시 로그인하세요." ;;
+    *"permission denied"*) die "이 사용자는 Docker 권한이 없어요. rootless Docker를 확인하세요." ;;
   esac
   die "Docker 가 꺼져 있어요. Docker Desktop(또는 docker 서비스)을 켠 뒤 다시 실행하세요."
 fi
@@ -146,7 +148,7 @@ docker compose build frontend || die "시청 화면을 만들지 못했어요."
 
 step "추론 장치 확인"
 # 설치한 추론 이미지에서 CUDA를 확인해야 Docker가 접근할 수 있는 GPU만 선택한다.
-if docker run --rm --network none --pull never --gpus all --entrypoint python \
+if gpu_uuid=$(python3 -IB "$HOME/harness/engine/host.py" gpu) && [ -n "$gpu_uuid" ] && docker run --rm --network none --pull never --gpus "device=$gpu_uuid" --entrypoint python \
     rtsp-tracking-backend:latest \
     -c 'import sys, torch; sys.exit(not torch.cuda.is_available())' >/dev/null 2>&1; then
   env_set COMPOSE_PATH_SEPARATOR ":"
@@ -159,6 +161,8 @@ else
 fi
 
 step "서비스 시작"
+HARNESS_GPU_UUID=$(python3 -IB "$HOME/harness/engine/host.py" compose)
+export HARNESS_GPU_UUID
 if ! docker compose up -d --no-build --pull never --wait --wait-timeout 900; then
   docker compose ps
   die "서비스 시작에 실패했어요. docker compose logs 로 원인을 확인하세요."

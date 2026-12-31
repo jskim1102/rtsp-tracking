@@ -55,7 +55,7 @@ def test_backend_port_is_not_published() -> None:
 def test_frontend_is_the_https_entrance_on_frontend_port() -> None:
     frontend = _service("frontend")
 
-    assert '"${FRONTEND_PORT:?set FRONTEND_PORT in .env}:443"' in frontend
+    assert '"127.0.0.1:${FRONTEND_PORT:?set FRONTEND_PORT in .env}:443"' in frontend
     assert re.search(r"networks:\s+- rtsp-tracking", frontend), "frontend 가 backend·mediamtx 내부망에 없다"
     assert "./certs:/etc/nginx/certs" in frontend
     assert '"curl", "-fsk", "-o", "/dev/null", "https://127.0.0.1/"' in frontend
@@ -164,11 +164,11 @@ def test_webrtc_signaling_port_is_published_to_this_pc_only() -> None:
     mediamtx = _service("mediamtx")
 
     assert '"127.0.0.1:${MEDIAMTX_WEBRTC_PORT:?set MEDIAMTX_WEBRTC_PORT in .env}:8889/tcp"' in mediamtx
-    assert '"${MEDIAMTX_RTSP_PORT:?set MEDIAMTX_RTSP_PORT in .env}:8554"' in mediamtx  # PRD 비목표: 그대로 공개
-    # 영상(ICE)은 브라우저가 MediaMTX 로 바로 받는다 — 프록시를 거치지 않아 그대로 연다.
+    assert '"127.0.0.1:${MEDIAMTX_RTSP_PORT:?set MEDIAMTX_RTSP_PORT in .env}:8554"' in mediamtx
+    # 영상 ICE는 공용 PC의 loopback으로만 게시한다.
     ice = "${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}"
-    assert f'"{ice}:{ice}/udp"' in mediamtx
-    assert f'"{ice}:{ice}/tcp"' in mediamtx
+    assert f'"127.0.0.1:{ice}:{ice}/udp"' in mediamtx
+    assert f'"127.0.0.1:{ice}:{ice}/tcp"' in mediamtx
 
 
 def test_frontend_build_takes_no_ports_or_credentials() -> None:
@@ -376,7 +376,10 @@ def test_dev_sh_passes_proxy_settings_to_vite_without_vite_prefix() -> None:
     assert "MEDIAMTX_WEBRTC_PORT='${MEDIAMTX_WEBRTC_PORT}'" in frontend_cmd
     assert "MEDIAMTX_PATH_PREFIX='${MEDIAMTX_PATH_PREFIX:-rtsp_tracking}'" in frontend_cmd
     assert "MEDIAMTX_VIEWER_USER='${MEDIAMTX_VIEWER_USER:-viewer_rtsp_tracking}'" in frontend_cmd
-    assert "MEDIAMTX_VIEWER_PASS='${MEDIAMTX_VIEWER_PASS:-}'" in frontend_cmd
+    assert "MEDIAMTX_VIEWER_PASS" not in frontend_cmd
+    assert "--host ${DEV_BIND_ADDRESS}" in frontend_cmd
+    assert 'host: "127.0.0.1"' in _read("frontend/vite.config.ts")
+    assert "allowedHosts: true" not in _read("frontend/vite.config.ts")
 
 
 # ─── 조각 G: 안내 (R-14) ───

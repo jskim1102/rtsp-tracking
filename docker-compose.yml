@@ -80,8 +80,7 @@ services:
     depends_on:
       - mediamtx
     logging: *default-logging
-    restart: unless-stopped
-
+    restart: "no"
   # ─────────────────────────────── Frontend ──────────────────────────────
   frontend:
     # 빌드에는 포트·자격증명을 넣지 않는다 — 넣은 값은 화면 번들에 그대로 남는다 (아래 environment 로 실행 때 받음).
@@ -100,7 +99,7 @@ services:
       MEDIAMTX_WEBRTC_HOST: ${MEDIAMTX_WEBRTC_HOST:-}
     ports:
       # 호스트 ${FRONTEND_PORT} → 컨테이너 443 (HTTPS + HTTP/2). 같은 포트로 온 http:// 는 https:// 로 넘긴다.
-      - "${FRONTEND_PORT:?set FRONTEND_PORT in .env}:443"
+      - "127.0.0.1:${FRONTEND_PORT:?set FRONTEND_PORT in .env}:443"
     volumes:
       # 인증서 폴더 — 운영자 인증서(server.crt·server.key)를 넣거나, 없으면 자체 서명 인증서가 여기 남아 업데이트 뒤에도 유지된다.
       - ./certs:/etc/nginx/certs
@@ -116,8 +115,7 @@ services:
       retries: 5
       start_period: 10s
     logging: *default-logging
-    restart: unless-stopped
-
+    restart: "no"
   # ─────────────────────────────── MediaMTX ──────────────────────────────
   mediamtx:
     image: bluenviron/mediamtx:1.19.1-ffmpeg
@@ -139,18 +137,17 @@ services:
     ports:
       # API 는 backend control plane 용이라 host loopback 에만 노출한다.
       - "127.0.0.1:${MEDIAMTX_API_PORT:?set MEDIAMTX_API_PORT in .env}:9997"
-      - "${MEDIAMTX_RTSP_PORT:?set MEDIAMTX_RTSP_PORT in .env}:8554"
+      - "127.0.0.1:${MEDIAMTX_RTSP_PORT:?set MEDIAMTX_RTSP_PORT in .env}:8554"
       # WebRTC 신호(WHEP)는 frontend 프록시가 내부망으로 넘긴다 — 호스트에는 이 PC 에만 연다 (dev.sh 의 개발 서버용).
       - "127.0.0.1:${MEDIAMTX_WEBRTC_PORT:?set MEDIAMTX_WEBRTC_PORT in .env}:8889/tcp"
-      - "${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}:${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}/udp"
-      - "${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}:${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}/tcp"
+      - "127.0.0.1:${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}:${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}/udp"
+      - "127.0.0.1:${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}:${MEDIAMTX_ICE_UDP_PORT:?set MEDIAMTX_ICE_UDP_PORT in .env}/tcp"
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
     networks:
       - rtsp-tracking
     logging: *default-logging
-    restart: unless-stopped
-
+    restart: "no"
 networks:
   # Compose 가 프로젝트별 내부망을 자체 생성한다. 외부 harness 인프라가 필요 없다.
   rtsp-tracking:
